@@ -961,6 +961,198 @@ class WorkloadPreparationTests_1(TestCase):
         prepare_file_offset_table.assert_called_with("/tmp/docs.json", 'http://benchmarks.opensearch.org/corpora/unit-test',
                                                      None, InstanceOf(loader.Downloader))
 
+class ParquetDocumentSetTests(TestCase):
+    def setUp(self):
+        self.preparator = loader.DocumentSetPreparator(workload_name="unit-test",
+                                                       downloader=loader.Downloader(offline=False, test_mode=False),
+                                                       decompressor=loader.Decompressor())
+
+    @staticmethod
+    def parquet_docs(**kwargs):
+        return workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file="docs.parquet",
+                                  number_of_documents=100, parquet_files=[("docs.parquet", 100)], **kwargs)
+
+    def prepare_with_local_files(self, docs, local_rows, data_roots=("/data/unittest",), rows_after_download=None):
+        def download(files, on_progress):
+            for _, path in files:
+                local_rows[path] = (rows_after_download or {}).get(path, 100)
+                on_progress(f"Downloaded [{path}]")
+
+        with mock.patch("os.path.isfile", side_effect=lambda path: path in local_rows), \
+                mock.patch("osbenchmark.utils.parquet.number_of_rows", side_effect=lambda path: local_rows[path]), \
+                mock.patch("osbenchmark.utils.parquet.download_files_in_subprocess", side_effect=download) as download_files:
+            self.preparator.prepare_parquet_document_set(docs, list(data_roots))
+        return download_files
+
+    def test_does_not_download_files_that_are_present(self):
+        download_files = self.prepare_with_local_files(self.parquet_docs(base_url="s3://bucket/data"),
+                                                       {"/data/unittest/docs.parquet": 100})
+
+        download_files.assert_not_called()
+
+    def test_uses_first_local_file_found(self):
+        download_files = self.prepare_with_local_files(self.parquet_docs(), {"/data/unittest/docs.parquet": 150},
+                                                       data_roots=("/workloads/unittest", "/data/unittest"))
+
+        download_files.assert_not_called()
+
+    def test_downloads_missing_and_short_files(self):
+        docs = workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file="day/*.parquet",
+                                  base_url="s3://bucket/data", number_of_documents=30,
+                                  parquet_files=[("day/a.parquet", 10), ("day/b.parquet", 20), ("day/c.parquet", 30)])
+        local_rows = {"/data/unittest/day/a.parquet": 10, "/data/unittest/day/c.parquet": 29}
+
+        download_files = self.prepare_with_local_files(docs, local_rows, rows_after_download={
+            "/data/unittest/day/b.parquet": 20, "/data/unittest/day/c.parquet": 30})
+
+        download_files.assert_called_once_with([("s3://bucket/data/day/b.parquet", "/data/unittest/day/b.parquet"),
+                                                ("s3://bucket/data/day/c.parquet", "/data/unittest/day/c.parquet")], mock.ANY)
+
+    def test_downloads_into_the_last_data_root(self):
+        download_files = self.prepare_with_local_files(self.parquet_docs(base_url="s3://bucket"), {},
+                                                       data_roots=("/workloads/unittest", "/data/unittest"))
+
+        download_files.assert_called_once_with([("s3://bucket/docs.parquet", "/data/unittest/docs.parquet")], mock.ANY)
+
+    def test_raises_error_if_local_file_is_missing_without_base_url(self):
+        with self.assertRaisesRegex(exceptions.DataError, r"Cannot find \[docs.parquet\] with \[100\] rows .* no base-url"):
+            self.prepare_with_local_files(self.parquet_docs(), {})
+
+    def test_does_not_download_in_offline_mode(self):
+        self.preparator.downloader.offline = True
+
+        with self.assertRaisesRegex(exceptions.SystemSetupError, r"\[1\] of \[1\] Parquet files are missing"):
+            self.prepare_with_local_files(self.parquet_docs(base_url="s3://bucket"), {})
+
+    def test_raises_error_if_downloaded_file_has_fewer_rows(self):
+        with self.assertRaisesRegex(exceptions.DataError, r"contains \[99\] rows but \[100\] are expected"):
+            self.prepare_with_local_files(self.parquet_docs(base_url="s3://bucket"), {},
+                                          rows_after_download={"/data/unittest/docs.parquet": 99})
+
+    def test_prepare_docs_routes_parquet_document_sets(self):
+        cfg = config.Config()
+        cfg.add(config.Scope.application, "benchmarks", "local.dataset.cache", "/data")
+        docs = self.parquet_docs(base_url="s3://bucket")
+        corpus = workload.DocumentCorpus("unittest", documents=[docs])
+        preparator = mock.create_autospec(loader.DocumentSetPreparator, instance=True)
+
+        loader.DefaultWorkloadPreparator.prepare_docs(cfg, workload.Workload(name="u", corpora=[corpus]), corpus, preparator)
+
+        preparator.prepare_parquet_document_set.assert_called_once_with(docs, ["/data/unittest"])
+        preparator.prepare_document_set.assert_not_called()
+
+    def test_test_mode_reads_first_rows_of_the_same_file(self):
+        cfg = config.Config()
+        cfg.add(config.Scope.application, "workload", "test.mode.enabled", True)
+        large, small = self.parquet_docs(), self.parquet_docs()
+        large.number_of_documents = 5000
+        small.number_of_documents = 10
+        t = workload.Workload(name="u", corpora=[workload.DocumentCorpus("unittest", documents=[large, small])])
+
+        loader.TestModeWorkloadProcessor(cfg).on_after_load_workload(t)
+
+        self.assertEqual([(1000, "docs.parquet"), (10, "docs.parquet")],
+                         [(d.number_of_documents, d.document_file) for d in t.corpora[0].documents])
+
+
+class ParquetFileListProcessorTests(TestCase):
+    @staticmethod
+    def parquet_docs(**kwargs):
+        return ParquetDocumentSetTests.parquet_docs(**kwargs)
+
+    @staticmethod
+    def listing_cfg(offline=False):
+        cfg = config.Config()
+        cfg.add(config.Scope.application, "system", "offline.mode", offline)
+        cfg.add(config.Scope.application, "benchmarks", "local.dataset.cache", "/data")
+        return cfg
+
+    @staticmethod
+    def glob_workload(**kwargs):
+        docs = workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file="day/*.parquet",
+                                  **kwargs)
+        return workload.Workload(name="u", corpora=[workload.DocumentCorpus("unittest", documents=[docs])])
+
+    @mock.patch("osbenchmark.utils.parquet.list_files_in_subprocess")
+    def test_lists_files_of_a_remote_glob(self, list_files):
+        list_files.return_value = [("s3://bucket/data/day/a.parquet", 10), ("s3://bucket/data/day/b.parquet", 20)]
+        t = self.glob_workload(base_url="s3://bucket/data/")
+
+        loader.ParquetFileListProcessor(self.listing_cfg()).on_after_load_workload(t)
+
+        docs = t.corpora[0].documents[0]
+        self.assertEqual((("day/a.parquet", 10), ("day/b.parquet", 20)), docs.parquet_files)
+        self.assertEqual(30, docs.number_of_documents)
+        self.assertIn("parquet_files = [2 files]", repr(docs))
+        list_files.assert_called_once_with("s3://bucket/data/day/*.parquet", mock.ANY)
+        cache_file = list_files.call_args[0][1]
+        self.assertRegex(cache_file, r"^/data/unittest/\.parquet-listing-[0-9a-f]{40}\.json$")
+
+    @mock.patch("osbenchmark.utils.parquet.list_files_in_subprocess")
+    def test_document_count_caps_the_rows_of_a_glob(self, list_files):
+        list_files.return_value = [("s3://bucket/day/a.parquet", 10), ("s3://bucket/day/b.parquet", 20)]
+        capped = self.glob_workload(base_url="s3://bucket", number_of_documents=25)
+        too_many = self.glob_workload(base_url="s3://bucket", number_of_documents=31)
+
+        loader.ParquetFileListProcessor(self.listing_cfg()).on_after_load_workload(capped)
+        self.assertEqual(25, capped.corpora[0].documents[0].number_of_documents)
+        with self.assertRaisesRegex(exceptions.DataError, r"matches \[2\] files with \[30\] rows but \[31\] documents"):
+            loader.ParquetFileListProcessor(self.listing_cfg()).on_after_load_workload(too_many)
+
+    @mock.patch("osbenchmark.workload.loader.data_dir")
+    @mock.patch("osbenchmark.utils.parquet.list_files_in_subprocess")
+    def test_lists_local_glob_in_the_first_data_root_with_files(self, list_files, data_dir):
+        list_files.side_effect = lambda pattern, _: [("/data/unittest/day/a.parquet", 5)] if pattern.startswith("/data/") else []
+        data_dir.return_value = ["/workloads/unittest", "/data/unittest"]
+        t = self.glob_workload()
+
+        loader.ParquetFileListProcessor(self.listing_cfg()).on_after_load_workload(t)
+
+        self.assertEqual((("day/a.parquet", 5),), t.corpora[0].documents[0].parquet_files)
+        self.assertEqual(["/workloads/unittest/day/*.parquet", "/data/unittest/day/*.parquet"],
+                         [c[0][0] for c in list_files.call_args_list])
+
+    @mock.patch("osbenchmark.utils.parquet.list_files_in_subprocess")
+    def test_raises_error_if_glob_matches_nothing(self, list_files):
+        list_files.return_value = []
+
+        with self.assertRaisesRegex(exceptions.DataError, r"No Parquet files match \[day/\*.parquet\]"):
+            loader.ParquetFileListProcessor(self.listing_cfg()).on_after_load_workload(self.glob_workload(base_url="s3://bucket"))
+
+    @mock.patch("osbenchmark.utils.parquet.cached_files")
+    @mock.patch("osbenchmark.utils.parquet.list_files_in_subprocess")
+    def test_reuses_the_last_remote_listing_in_offline_mode(self, list_files, cached_files):
+        cached_files.return_value = [("s3://bucket/day/a.parquet", 5), ("s3://bucket/day/b.parquet", 7)]
+        t = self.glob_workload(base_url="s3://bucket")
+
+        loader.ParquetFileListProcessor(self.listing_cfg(offline=True)).on_after_load_workload(t)
+
+        self.assertEqual((("day/a.parquet", 5), ("day/b.parquet", 7)), t.corpora[0].documents[0].parquet_files)
+        self.assertRegex(cached_files.call_args[0][0], r"^/data/unittest/\.parquet-listing-[0-9a-f]{40}\.json$")
+        list_files.assert_not_called()
+
+    @mock.patch("osbenchmark.utils.parquet.cached_files")
+    def test_requires_a_remote_listing_in_offline_mode(self, cached_files):
+        cached_files.return_value = None
+
+        with self.assertRaisesRegex(exceptions.SystemSetupError, r"Run once without offline mode"):
+            loader.ParquetFileListProcessor(self.listing_cfg(offline=True)).on_after_load_workload(
+                self.glob_workload(base_url="s3://bucket"))
+
+    @mock.patch("osbenchmark.utils.parquet.list_files_in_subprocess")
+    def test_ignores_single_files(self, list_files):
+        t = workload.Workload(name="u", corpora=[workload.DocumentCorpus("unittest", documents=[self.parquet_docs()])])
+
+        loader.ParquetFileListProcessor(self.listing_cfg()).on_after_load_workload(t)
+
+        list_files.assert_not_called()
+
+    def test_lists_files_before_test_mode(self):
+        processors = loader.WorkloadProcessorRegistry(self.listing_cfg()).required_processors
+
+        self.assertIsInstance(processors[0], loader.ParquetFileListProcessor)
+
+
 class TemplateSource(TestCase):
     @mock.patch("osbenchmark.utils.io.dirname")
     @mock.patch.object(loader.TemplateSource, "read_glob_files")
@@ -1544,6 +1736,41 @@ class WorkloadPathTests(TestCase):
                          t.corpora[0].documents[0].document_file)
         self.assertEqual("/data/unittest/docs/documents.json.bz2",
                          t.corpora[0].documents[0].document_archive)
+
+    @mock.patch("os.path.exists")
+    def test_reads_parquet_from_the_data_directory_even_if_url_is_given(self, path_exists):
+        path_exists.return_value = True
+        cfg = config.Config()
+        cfg.add(config.Scope.application, "benchmarks", "local.dataset.cache", "/data")
+        docs = workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file="docs.parquet",
+                                  base_url="s3://bucket/data", number_of_documents=10, parquet_files=[("docs.parquet", 10)])
+        t = workload.Workload(name="u", corpora=[workload.DocumentCorpus("unittest", documents=[docs])])
+
+        loader.set_absolute_data_path(cfg, t)
+
+        self.assertEqual("/data/unittest/docs.parquet", docs.document_file)
+        self.assertEqual((("/data/unittest/docs.parquet", 10),), docs.parquet_files)
+
+    @mock.patch("osbenchmark.workload.loader.data_dir")
+    @mock.patch("os.path.exists")
+    def test_sets_absolute_paths_of_all_parquet_files(self, path_exists, data_dir):
+        path_exists.side_effect = lambda path: path.startswith("/data/")
+        data_dir.return_value = ["/workloads/unittest", "/data/unittest"]
+        cfg = config.Config()
+
+        def glob_docs(**kwargs):
+            return workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file="day/*.parquet",
+                                      number_of_documents=30, parquet_files=[("day/a.parquet", 10), ("day/b.parquet", 20)],
+                                      **kwargs)
+
+        remote, local = glob_docs(base_url="s3://bucket/data"), glob_docs()
+        t = workload.Workload(name="unittest", corpora=[workload.DocumentCorpus("unittest", documents=[remote, local])])
+
+        loader.set_absolute_data_path(cfg, t)
+
+        for docs in (remote, local):
+            self.assertEqual("day/*.parquet", docs.document_file)
+            self.assertEqual((("/data/unittest/day/a.parquet", 10), ("/data/unittest/day/b.parquet", 20)), docs.parquet_files)
 
 
 class WorkloadFilterTests(TestCase):
@@ -2297,6 +2524,78 @@ class WorkloadSpecificationReaderTests(TestCase):
             reader("unittest", workload_specification, "/mappings")
         self.assertEqual(
             "Workload 'unittest' is invalid. Mandatory element 'document-count' is missing.", ctx.exception.args[0])
+
+    @staticmethod
+    def parquet_workload(**corpus_options):
+        return {
+            "description": "description for unit test",
+            "indices": [{"name": "test-index"}],
+            "corpora": [
+                {
+                    "name": "test",
+                    "base-url": "s3://bucket/data",
+                    "source-format": "parquet",
+                    "documents": [{"source-file": "documents.parquet", "document-count": 1000}],
+                    **corpus_options
+                }
+            ],
+            "test_procedures": []
+        }
+
+    def test_parse_parquet_corpus(self):
+        resulting_workload = loader.WorkloadSpecificationReader()("unittest", self.parquet_workload(), "/mappings")
+
+        docs = resulting_workload.corpora[0].documents[0]
+        self.assertTrue(docs.is_parquet)
+        self.assertEqual("documents.parquet", docs.document_file)
+        self.assertIsNone(docs.document_archive)
+        self.assertEqual("s3://bucket/data", docs.base_url)
+        self.assertEqual(1000, docs.number_of_documents)
+        self.assertEqual("test-index", docs.target_index)
+        self.assertEqual((("documents.parquet", 1000),), docs.parquet_files)
+        self.assertIsNone(docs.columns)
+        self.assertEqual((), docs.vector_columns)
+
+    def test_parse_parquet_glob_with_columns(self):
+        spec = self.parquet_workload(columns=["url", "embedding"], documents=[
+            {"source-file": "day/*.parquet", "vector-columns": ["embedding"]},
+            {"source-file": "other/*.parquet", "document-count": 10, "columns": ["url"]},
+        ])
+
+        glob_docs, capped_docs = loader.WorkloadSpecificationReader()("unittest", spec, "/mappings").corpora[0].documents
+
+        self.assertTrue(glob_docs.is_parquet_glob)
+        self.assertIsNone(glob_docs.parquet_files)
+        self.assertEqual(0, glob_docs.number_of_documents)
+        self.assertEqual(("url", "embedding"), glob_docs.columns)
+        self.assertEqual(("embedding",), glob_docs.vector_columns)
+        self.assertEqual(10, capped_docs.number_of_documents)
+        self.assertEqual(("url",), capped_docs.columns)
+        self.assertIn("parquet_files = [None]", repr(glob_docs))
+
+    def test_parse_parquet_corpus_rejects_invalid_glob_and_column_options(self):
+        invalid = {
+            "cannot be used with the glob": {"documents": [{"source-file": "*.parquet", "source-url": "s3://b/a.parquet"}]},
+            "are not in columns": {"columns": ["url"], "vector-columns": ["embedding"]},
+            "only source-format \\[parquet\\] supports": {"source-format": "bulk", "columns": ["url"]},
+        }
+        for message, corpus_options in invalid.items():
+            with self.subTest(corpus_options=corpus_options):
+                with self.assertRaisesRegex(loader.WorkloadSyntaxError, message):
+                    loader.WorkloadSpecificationReader()("unittest", self.parquet_workload(**corpus_options), "/mappings")
+
+    def test_parse_parquet_corpus_rejects_unsupported_options(self):
+        unsupported = [
+            {"streaming-ingestion": "aws"},
+            {"includes-action-and-meta-data": True},
+            {"documents": [{"source-file": "documents.parquet.gz", "document-count": 1000}]},
+            {"documents": [{"source-file": "documents.parquet", "document-count": 1000,
+                            "source-file-parts": [{"name": "documents.parquet.part1", "size": 10}]}]},
+        ]
+        for corpus_options in unsupported:
+            with self.subTest(corpus_options=corpus_options):
+                with self.assertRaisesRegex(loader.WorkloadSyntaxError, r"uses source-format \[parquet\], which does not support"):
+                    loader.WorkloadSpecificationReader()("unittest", self.parquet_workload(**corpus_options), "/mappings")
 
     @mock.patch("osbenchmark.workload.loader.register_all_params_in_workload")
     def test_parse_with_scalar_clients_list_raises_clean_error(self, mocked_params_checker):
@@ -4513,6 +4812,7 @@ class WorkloadProcessorRegistryTests(TestCase):
         cfg.add(config.Scope.application, "system", "offline.mode", False)
         tpr = loader.WorkloadProcessorRegistry(cfg)
         expected_defaults = [
+            loader.ParquetFileListProcessor,
             loader.TaskFilterWorkloadProcessor,
             loader.TestModeWorkloadProcessor,
             loader.QueryRandomizerWorkloadProcessor,
@@ -4530,6 +4830,7 @@ class WorkloadProcessorRegistryTests(TestCase):
         tpr.processors  # pylint: disable=pointless-statement
         tpr.register_workload_processor(MyMockWorkloadProcessor())
         expected_processors = [
+            loader.ParquetFileListProcessor,
             loader.TaskFilterWorkloadProcessor,
             loader.TestModeWorkloadProcessor,
             loader.QueryRandomizerWorkloadProcessor,
@@ -4548,6 +4849,7 @@ class WorkloadProcessorRegistryTests(TestCase):
         tpr.processors  # pylint: disable=pointless-statement
         tpr.register_workload_processor(loader.DefaultWorkloadPreparator(cfg))
         expected_processors = [
+            loader.ParquetFileListProcessor,
             loader.TaskFilterWorkloadProcessor,
             loader.TestModeWorkloadProcessor,
             loader.QueryRandomizerWorkloadProcessor,

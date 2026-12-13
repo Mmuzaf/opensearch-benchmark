@@ -41,7 +41,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
 
 from osbenchmark import exceptions
-from osbenchmark.utils import io
+from osbenchmark.utils import io, parquet
 from osbenchmark.utils.dataset import DataSet, get_data_set, Context
 from osbenchmark.utils.parse import parse_string_parameter, parse_int_parameter
 from osbenchmark.workload import loader, workload
@@ -729,11 +729,11 @@ class BulkIndexParamSource(ParamSource):
 
         for corpus in t.corpora:
             if corpus.name in corpora_names:
-                filtered_corpus = corpus.filter(source_format=workload.Documents.SOURCE_FORMAT_BULK,
+                filtered_corpus = corpus.filter(source_format=workload.Documents.BULK_SOURCE_FORMATS,
                                                 target_indices=params.get("indices"),
                                                 target_data_streams=params.get("data-streams"))
                 if filtered_corpus.streaming_ingestion or \
-                   filtered_corpus.number_of_documents(source_format=workload.Documents.SOURCE_FORMAT_BULK) > 0:
+                   filtered_corpus.number_of_documents(source_format=workload.Documents.BULK_SOURCE_FORMATS) > 0:
                     corpora.append(filtered_corpus)
 
         # the workload has corpora but none of them match
@@ -1071,6 +1071,16 @@ class VectorDataSetPartitionParamSource(ParamSource):
         return corpora
 
 
+def neighbor_ids(neighbors):
+    """
+    :param neighbors: A row of a neighbors data set. It holds numbers, strings, or bytes if read from an HDF5 string dataset.
+    :return: The neighbor IDs as strings.
+    """
+    if neighbors.dtype.kind in "iuf":
+        return [str(n) for n in neighbors.astype(int)]
+    return [n.decode("utf-8") if isinstance(n, bytes) else str(n) for n in neighbors]
+
+
 class VectorSearchPartitionParamSource(VectorDataSetPartitionParamSource):
     """ Parameter source for k-NN. Queries are created from data set
     provided.
@@ -1281,14 +1291,14 @@ class VectorSearchPartitionParamSource(VectorDataSetPartitionParamSource):
         neighbor = self.neighbors_data_set.read(1)[0]
 
         if self.radial_search_type:
-            true_neighbors = list(map(str, neighbor[:self.k].astype(int)))
+            true_neighbors = neighbor_ids(neighbor[:self.k])
             threshold_row = self.threshold_data_set.read(1)[0]
             threshold_value = float(threshold_row[self.k - 1])
             self.query_params[self.radial_search_type] = threshold_value
         elif self.k is not None:
-            true_neighbors = list(map(str, neighbor[:self.k].astype(int)))
+            true_neighbors = neighbor_ids(neighbor[:self.k])
         else:
-            true_neighbors = list(map(str, neighbor[neighbor >= 0].astype(int)))
+            true_neighbors = [n for n in neighbor_ids(neighbor) if n != "-1"]
 
         self.query_params.update({
             "neighbors": true_neighbors,
@@ -1684,7 +1694,10 @@ def chain(*iterables):
 
 def create_default_reader(corpus, docs, offset, num_lines, num_docs, batch_size, bulk_size, id_conflicts, conflict_probability,
                           on_conflict, recency):
-    source = Slice(io.MmapSource, offset, num_lines, corpus, docs)
+    if docs.is_parquet:
+        source = parquet.ParquetSlice(docs.parquet_files, offset, num_lines, docs.columns, docs.vector_columns)
+    else:
+        source = Slice(io.MmapSource, offset, num_lines, corpus, docs)
     target = None
     use_create = False
     if docs.target_index:

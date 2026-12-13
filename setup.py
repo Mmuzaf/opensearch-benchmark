@@ -121,6 +121,12 @@ install_requires = [
     "mimesis==22.2.0",
     # License: BSD-3-Clause
     "pandas==2.3.3",
+    # License: Apache 2.0
+    # Required for Parquet document corpora. pyarrow 26 requires NumPy 2, which conflicts with the numpy pin above.
+    "pyarrow==25.0.1",
+    # License: Apache 2.0 or MIT
+    # Required to encode Parquet rows, including NumPy vectors, as JSON
+    "orjson==3.13.0",
     # Licence: BSD-3-Clause
     "dask==2026.8.0",
     # Licence: BSD-3-Clause

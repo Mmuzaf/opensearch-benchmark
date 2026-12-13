@@ -25,7 +25,7 @@
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from osbenchmark import publisher
+from osbenchmark import metrics, publisher
 
 # pylint: disable=protected-access
 class FormatterTests(TestCase):
@@ -149,3 +149,40 @@ class SummaryResultsPublisherTotalIndexingTimeTests(TestCase):
 
     def test_bulk_task_without_duration_publishes_nothing_even_when_publishing_all_values(self):
         self.assertEqual([], self._publisher(values="all")._publish_bulk_task_duration({"operation-type": "bulk"}, "bulk-index"))
+
+
+class ComparisonPublisherRecallTests(TestCase):
+    def setUp(self):
+        config = Mock()
+        config.opts.side_effect = lambda section, key, mandatory=True, default_value=None: default_value
+        self.publisher = publisher.ComparisonPublisher(config)
+        self.publisher.plain = True
+
+    @staticmethod
+    def stats(recall_k=None, recall_1=None, radial=None):
+        stats = metrics.GlobalStats()
+        if recall_k is not None:
+            stats.add_correctness_metrics("query", "query", {"mean": recall_k}, {"mean": recall_1}, 0.0, 1000)
+        if radial is not None:
+            stats.add_radial_correctness_metrics("query", "query", {"mean": radial}, {"mean": radial}, None, None)
+        return stats
+
+    def test_compares_recall(self):
+        lines = self.publisher._publish_recall(self.stats(0.8, 0.9, radial=0.5), self.stats(0.9, 0.9, radial=0.5), "query")
+
+        self.assertEqual([
+            ["Mean recall@k", "query", 0.8, 0.9, "+12.50% :green_circle:", "+0.10000", ""],
+            ["Mean recall@1", "query", 0.9, 0.9, "0.00%", "0.00000", ""],
+            ["Mean recall@max_distance", "query", 0.5, 0.5, "0.00%", "0.00000", ""],
+            ["Mean recall@max_distance_1", "query", 0.5, 0.5, "0.00%", "0.00000", ""],
+        ], lines)
+
+    def test_publishes_no_recall_if_a_run_has_none(self):
+        self.assertEqual([], self.publisher._publish_recall(self.stats(), self.stats(0.9, 0.9), "query"))
+        self.assertEqual([], self.publisher._publish_recall(self.stats(0.9, 0.9), self.stats(), "query"))
+
+    def test_marker_follows_the_better_direction(self):
+        self.assertEqual("+20.00% :green_circle:", self.publisher._diff(100, 120, treat_increase_as_improvement=True)[0])
+        self.assertEqual("-20.00% :red_circle:", self.publisher._diff(100, 80, treat_increase_as_improvement=True)[0])
+        self.assertEqual("+20.00% :red_circle:", self.publisher._diff(100, 120, treat_increase_as_improvement=False)[0])
+        self.assertEqual("-20.00% :green_circle:", self.publisher._diff(100, 80, treat_increase_as_improvement=False)[0])

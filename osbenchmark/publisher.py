@@ -499,6 +499,7 @@ class ComparisonPublisher:
                 if self.show_processing_time:
                     metrics_table.extend(self._publish_processing_time(baseline_stats, contender_stats, t))
                 metrics_table.extend(self._publish_error_rate(baseline_stats, contender_stats, t))
+                metrics_table.extend(self._publish_recall(baseline_stats, contender_stats, t))
         return metrics_table
 
     def _write_results(self, metrics_table, metrics_table_console):
@@ -557,6 +558,18 @@ class ComparisonPublisher:
             self._line("error rate", baseline_error_rate, contender_error_rate, task, "%",
                        treat_increase_as_improvement=False, formatter=convert.factor(100.0))
         )
+
+    def _publish_recall(self, baseline_stats, contender_stats, task):
+        baseline = baseline_stats.correctness(task)
+        contender = contender_stats.correctness(task)
+
+        def mean(record, key):
+            return (record.get(key) or {}).get("mean")
+
+        return self._join(*[
+            self._line(f"Mean {key}", mean(baseline, key), mean(contender, key), task, "", treat_increase_as_improvement=True)
+            for key in ["recall@k", "recall@1", "recall@max_distance", "recall@max_distance_1", "recall@min_score", "recall@min_score_1"]
+        ])
 
     def _publish_ml_processing_times(self, baseline_stats, contender_stats):
         lines = []
@@ -794,10 +807,15 @@ class ComparisonPublisher:
             color_smaller = console.format.green
             color_neutral = console.format.neutral
 
+        if treat_increase_as_improvement:
+            marker_greater, marker_smaller = ":green_circle:", ":red_circle:"
+        else:
+            marker_greater, marker_smaller = ":red_circle:", ":green_circle:"
+
         if percentage_diff > 5.0:
-            return color_greater("+%.2f%%" % percentage_diff)+" :red_circle:",color_greater("+%.5f" % diff)
+            return color_greater("+%.2f%%" % percentage_diff)+" "+marker_greater,color_greater("+%.5f" % diff)
         elif percentage_diff < -5.0:
-            return color_smaller("%.2f%%" % percentage_diff)+" :green_circle:",color_smaller("%.5f" % diff)
+            return color_smaller("%.2f%%" % percentage_diff)+" "+marker_smaller,color_smaller("%.5f" % diff)
         else:
             # tabulate needs this to align all values correctly
             return color_neutral("%.2f%%" % percentage_diff),color_neutral("%.5f" % diff)

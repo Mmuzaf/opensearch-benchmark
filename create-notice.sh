@@ -55,6 +55,8 @@ function main {
     add_license "google-resumable-media" "https://raw.githubusercontent.com/googleapis/google-resumable-media-python/master/LICENSE"
     add_license "google-auth" "https://raw.githubusercontent.com/googleapis/google-auth-library-python/master/LICENSE"
     add_license "aiokafka" "https://raw.githubusercontent.com/aio-libs/aiokafka/master/LICENSE"
+    add_license "pyarrow" "https://raw.githubusercontent.com/apache/arrow/main/LICENSE.txt"
+    add_license "orjson" "https://raw.githubusercontent.com/ijl/orjson/master/LICENSE-APACHE"
 
     # transitive dependencies
     # Jinja2 dependencies

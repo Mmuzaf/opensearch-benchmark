@@ -23,6 +23,8 @@
 # under the License.
 # pylint: disable=protected-access
 
+import json
+import os
 import random
 import shutil
 import tempfile
@@ -30,6 +32,8 @@ from unittest import TestCase
 
 import h5py
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from osbenchmark import exceptions
 from osbenchmark.utils import io
@@ -1216,6 +1220,68 @@ class BulkIndexParamSourceTests(TestCase):
         # should have looped back to the beginning
         assert partition.total_bulks == 1
         assert partition.current_bulk == 1
+
+
+class ParquetBulkIndexTests(TestCase):
+    @staticmethod
+    def bulks_for_client(corpus, client_index, total_clients):
+        source = params.BulkIndexParamSource(workload=workload.Workload(name="unit-test", corpora=[corpus]),
+                                             params={"bulk-size": 3})
+        partition = source.partition(client_index, total_clients)
+        bulks = []
+        while True:
+            try:
+                bulks.append(partition.params())
+            except StopIteration:
+                return bulks
+
+    def test_clients_index_their_own_rows_of_a_parquet_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "docs.parquet")
+            pq.write_table(pa.table({"id": pa.array(range(10), pa.int64())}), path, row_group_size=4)
+            corpus = workload.DocumentCorpus("parquet", documents=[
+                workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file=path,
+                                   number_of_documents=10, target_index="test-idx", parquet_files=[(path, 10)]),
+                workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_HDF5, document_file="vectors.hdf5",
+                                   number_of_documents=10, target_index="test-idx"),
+            ])
+
+            first_client = self.bulks_for_client(corpus, 0, 2)
+            second_client = self.bulks_for_client(corpus, 1, 2)
+
+        self.assertEqual([3, 2, 3, 2], [bulk["bulk-size"] for bulk in first_client + second_client])
+        self.assertEqual(
+            b'{"index": {"_index": "test-idx"}}\n{"id":5}\n'
+            b'{"index": {"_index": "test-idx"}}\n{"id":6}\n'
+            b'{"index": {"_index": "test-idx"}}\n{"id":7}\n',
+            second_client[0]["body"])
+        indexed_ids = [json.loads(line)["id"] for bulk in first_client + second_client for line in bulk["body"].splitlines()[1::2]]
+        self.assertEqual(list(range(10)), indexed_ids)
+
+    def test_clients_split_rows_of_several_parquet_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for i, rows in enumerate([4, 3, 6]):
+                path = os.path.join(tmp, f"part-{i}.parquet")
+                first_id = sum(n for _, n in files)
+                pq.write_table(pa.table({"id": pa.array(range(first_id, first_id + rows), pa.int64()),
+                                         "skipped": pa.array(["x"] * rows),
+                                         "embedding": pa.array([[0.1, 0.2]] * rows, pa.list_(pa.float64()))}),
+                               path, row_group_size=2)
+                files.append((path, rows))
+            corpus = workload.DocumentCorpus("parquet", documents=[
+                workload.Documents(source_format=workload.Documents.SOURCE_FORMAT_PARQUET, document_file="*.parquet",
+                                   number_of_documents=13, target_index="test-idx", parquet_files=files,
+                                   columns=["id", "embedding"], vector_columns=["embedding"]),
+            ])
+
+            first_client = self.bulks_for_client(corpus, 0, 2)
+            second_client = self.bulks_for_client(corpus, 1, 2)
+
+        self.assertEqual([3, 3, 3, 3, 1], [bulk["bulk-size"] for bulk in first_client + second_client])
+        docs = [json.loads(line) for bulk in first_client + second_client for line in bulk["body"].splitlines()[1::2]]
+        self.assertEqual(list(range(13)), [doc["id"] for doc in docs])
+        self.assertEqual({"id": 0, "embedding": [0.1, 0.2]}, docs[0])
 
 
 class BulkDataGeneratorTests(TestCase):
@@ -3001,6 +3067,32 @@ class VectorSearchPartitionPartitionParamSourceTestCase(TestCase):
         # Assert last call creates stop iteration
         with self.assertRaises(StopIteration):
             query_param_source_partition.params()
+
+    def test_params_with_string_neighbors(self):
+        data_set_path = os.path.join(self.data_set_dir, "string-neighbors.hdf5")
+        with h5py.File(data_set_path, "w") as f:
+            f.create_dataset("test", data=np.ones((2, 4), dtype=np.float32))
+            for key in ("neighbors", "radial_neighbors"):
+                f.create_dataset(key, data=[["url-a", "url-b", "-1"], ["url-c", "-1", "-1"]], dtype=h5py.string_dtype())
+
+        def neighbors(params):
+            source = VectorSearchPartitionParamSource(workload.Workload(name="unit-test"), {
+                "field": self.DEFAULT_FIELD_NAME,
+                "data_set_format": self.DEFAULT_TYPE,
+                "data_set_path": data_set_path,
+                **params,
+            }, {"index": self.DEFAULT_INDEX_NAME, "request-params": {}})
+            partition = source.partition(0, 1)
+            return [partition.params()["neighbors"] for _ in range(2)]
+
+        self.assertEqual([["url-a", "url-b"], ["url-c", "-1"]], neighbors({"k": 2}))
+        self.assertEqual([["url-a", "url-b"], ["url-c"]], neighbors({"max_distance": 1.0}))
+
+    def test_neighbor_ids_are_strings(self):
+        self.assertEqual(["7", "-1"], params.neighbor_ids(np.array([7, -1], dtype=np.int32)))
+        self.assertEqual(["7"], params.neighbor_ids(np.array([7.0])))
+        self.assertEqual(["a", "b"], params.neighbor_ids(np.array([b"a", "b"], dtype=object)))
+        self.assertEqual(["a"], params.neighbor_ids(np.array(["a"])))
 
     def test_post_filter(self):
         # Create a data set

@@ -2394,6 +2394,16 @@ class GlobalStats:
                 return r
         return None
 
+    def correctness(self, task):
+        """
+        :return: The recall metrics of the task merged into one dict. Empty if the task has none.
+        """
+        record = {}
+        for r in self.correctness_metrics:
+            if r["task"] == task:
+                record.update(r)
+        return record
+
 
 class SystemStatsCalculator:
     def __init__(self, store, node_name):

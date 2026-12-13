@@ -3500,6 +3500,41 @@ class VectorSearchQueryRunnerTests(TestCase):
     @mock.patch('osbenchmark.client.RequestContextHolder.on_client_request_start')
     @mock.patch("opensearchpy.OpenSearch")
     @run_async
+    async def test_calculate_recall_with_padded_and_string_neighbors(self, opensearch, on_client_request_start, on_client_request_end):
+        cases = [
+            # (hits, neighbors, k, extra params, expected recall@k, expected recall@1)
+            ([{"_id": 101}, {"_id": 102}], ["201", "-1", "-1"], 3, {}, 0.0, 0.0),
+            ([{"_id": "a"}, {"_id": "b"}, {"_id": "c"}], ["c"] + ["-1"] * 9, 10, {}, 1.0, 0.0),
+            ([{"_id": 1, "_source": {"url": "https://x/a"}}, {"_id": 2, "_source": {"url": "https://x/z"}}],
+             ["https://x/a", "https://x/b"], 2, {"id-field-name": "url"}, 0.5, 1.0),
+            ([{"_id": 7}, {"_id": 8}], ["8", "7"], 2, {}, 1.0, 0.0),
+        ]
+        query_runner = runner.Query()
+        for hits, neighbors, k, extra_params, recall_k, recall_1 in cases:
+            with self.subTest(neighbors=neighbors):
+                search_response = {"timed_out": False, "took": 5, "hits": {"total": {"value": len(hits), "relation": "eq"}, "hits": hits}}
+                opensearch.transport.perform_request.return_value = as_future(io.StringIO(json.dumps(search_response)))
+                params = {
+                    "index": "unittest",
+                    "operation-type": "vector-search",
+                    "detailed-results": True,
+                    "response-compression-enabled": False,
+                    "k": k,
+                    "neighbors": neighbors,
+                    "body": {"query": {"knn": {"location": {"vector": [5, 4], "k": k}}}},
+                    **extra_params,
+                }
+
+                async with query_runner:
+                    result = await query_runner(opensearch, params)
+
+                self.assertEqual(recall_k, result["recall@k"])
+                self.assertEqual(recall_1, result["recall@1"])
+
+    @mock.patch('osbenchmark.client.RequestContextHolder.on_client_request_end')
+    @mock.patch('osbenchmark.client.RequestContextHolder.on_client_request_start')
+    @mock.patch("opensearchpy.OpenSearch")
+    @run_async
     async def test_query_vector_search_should_skip_calculate_recall(self, opensearch, on_client_request_start, on_client_request_end):
         num_clients = 9
         class WorkerCoordinatorTestParamSource:

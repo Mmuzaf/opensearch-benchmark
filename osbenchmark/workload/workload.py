@@ -28,6 +28,7 @@ import re
 from enum import Enum, unique, auto, IntEnum
 
 from osbenchmark import exceptions
+from osbenchmark.utils import parquet
 
 
 class Index:
@@ -188,12 +189,16 @@ class Documents:
     SOURCE_FORMAT_BULK = "bulk"
     SOURCE_FORMAT_HDF5 = "hdf5"
     SOURCE_FORMAT_BIG_ANN = "big-ann"
-    SUPPORTED_SOURCE_FORMAT = [SOURCE_FORMAT_BULK, SOURCE_FORMAT_HDF5, SOURCE_FORMAT_BIG_ANN]
+    SOURCE_FORMAT_PARQUET = "parquet"
+    SUPPORTED_SOURCE_FORMAT = [SOURCE_FORMAT_BULK, SOURCE_FORMAT_HDF5, SOURCE_FORMAT_BIG_ANN, SOURCE_FORMAT_PARQUET]
+    # source formats whose documents the bulk operation indexes
+    BULK_SOURCE_FORMATS = [SOURCE_FORMAT_BULK, SOURCE_FORMAT_PARQUET]
 
     def __init__(self, source_format, document_file=None, document_file_parts=None, document_archive=None, base_url=None, source_url=None,
                  includes_action_and_meta_data=False,
                  number_of_documents=0, compressed_size_in_bytes=0, uncompressed_size_in_bytes=0, target_index=None,
-                 target_data_stream=None, target_type=None, meta_data=None):
+                 target_data_stream=None, target_type=None, meta_data=None, parquet_files=None, columns=None,
+                 vector_columns=None):
         """
 
         :param source_format: The format of these documents. Mandatory.
@@ -220,6 +225,10 @@ class Documents:
         :param target_type: The document type to target for bulk operations. May be ``None`` if ``includes_action_and_meta_data``
                             is ``False``.
         :param meta_data: A dict containing key-value pairs with additional meta-data describing documents. Optional.
+        :param parquet_files: Parquet only. A tuple of ``(file name, rows)`` pairs, read in order as one table. ``None``
+                              until a glob in ``document_file`` is expanded.
+        :param columns: Parquet only. The columns to index. ``None`` indexes all columns.
+        :param vector_columns: Parquet only. List columns to send as float32 vectors.
         """
 
         self.source_format = source_format
@@ -236,6 +245,9 @@ class Documents:
         self.target_data_stream = target_data_stream
         self.target_type = target_type
         self.meta_data = meta_data or {}
+        self.parquet_files = tuple(parquet_files) if parquet_files is not None else None
+        self.columns = tuple(columns) if columns is not None else None
+        self.vector_columns = tuple(vector_columns or ())
 
     def has_compressed_corpus(self):
         return self.document_archive is not None
@@ -279,6 +291,14 @@ class Documents:
         return self.source_format == Documents.SOURCE_FORMAT_BULK
 
     @property
+    def is_parquet(self):
+        return self.source_format == Documents.SOURCE_FORMAT_PARQUET
+
+    @property
+    def is_parquet_glob(self):
+        return self.is_parquet and parquet.is_glob(self.document_file)
+
+    @property
     def support_file_offset_table(self):
         # Will support create file offset table only for bulk source formats. In future we can move it to
         # a list instead of checking bulk directly
@@ -294,23 +314,29 @@ class Documents:
     def __repr__(self):
         r = []
         for prop, value in vars(self).items():
-            r.append("%s = [%s]" % (prop, repr(value)))
+            if prop == "parquet_files" and value is not None:
+                r.append("%s = [%d files]" % (prop, len(value)))
+            else:
+                r.append("%s = [%s]" % (prop, repr(value)))
         return ", ".join(r)
 
     def __hash__(self):
         return hash(self.source_format) ^ hash(self.document_file) ^ hash(self.document_archive) ^ hash(self.base_url) ^ \
                hash(self.source_url) ^ hash(self.includes_action_and_meta_data) ^ hash(self.number_of_documents) ^ \
                hash(self.compressed_size_in_bytes) ^ hash(self.uncompressed_size_in_bytes) ^ hash(self.target_index) ^ \
-               hash(self.target_data_stream) ^ hash(self.target_type) ^ hash(frozenset(self.meta_data.items()))
+               hash(self.target_data_stream) ^ hash(self.target_type) ^ hash(frozenset(self.meta_data.items())) ^ \
+               hash(self.parquet_files) ^ hash(self.columns) ^ hash(self.vector_columns)
 
     def __eq__(self, othr):
         return (isinstance(othr, type(self)) and
                 (self.source_format, self.document_file, self.document_archive, self.base_url, self.source_url,
                  self.includes_action_and_meta_data, self.number_of_documents, self.compressed_size_in_bytes,
-                 self.uncompressed_size_in_bytes, self.target_type, self.target_data_stream, self.target_type, self.meta_data) ==
+                 self.uncompressed_size_in_bytes, self.target_type, self.target_data_stream, self.target_type, self.meta_data,
+                 self.parquet_files, self.columns, self.vector_columns) ==
                 (othr.source_format, othr.document_file, othr.document_archive, othr.base_url, self.source_url,
                  othr.includes_action_and_meta_data, othr.number_of_documents, othr.compressed_size_in_bytes,
-                 othr.uncompressed_size_in_bytes, othr.target_type, othr.target_data_stream, othr.target_type, othr.meta_data))
+                 othr.uncompressed_size_in_bytes, othr.target_type, othr.target_data_stream, othr.target_type, othr.meta_data,
+                 othr.parquet_files, othr.columns, othr.vector_columns))
 
 
 class DocumentCorpus:
@@ -327,9 +353,13 @@ class DocumentCorpus:
         self.meta_data = meta_data or {}
 
     def number_of_documents(self, source_format):
+        """
+        :param source_format: A source format or a list of source formats.
+        """
+        source_formats = [source_format] if isinstance(source_format, str) else source_format
         num = 0
         for doc in self.documents:
-            if doc.source_format == source_format:
+            if doc.source_format in source_formats:
                 num += doc.number_of_documents
         return num
 
@@ -352,10 +382,14 @@ class DocumentCorpus:
         return num
 
     def filter(self, source_format=None, target_indices=None, target_data_streams=None):
+        """
+        :param source_format: A source format or a list of source formats to keep. Keeps all if ``None``.
+        """
+        source_formats = [source_format] if isinstance(source_format, str) else source_format
         filtered = []
         for d in self.documents:
             # skip if source format or target index does not match
-            if source_format and d.source_format != source_format:
+            if source_formats and d.source_format not in source_formats:
                 continue
             if target_indices and d.target_index not in target_indices:
                 continue
@@ -482,7 +516,7 @@ class Workload:
         num_docs = 0
         for corpus in self.corpora:
             # TODO #341: Improve API to let users define what they want (everything, just specific types, ...)
-            num_docs += corpus.number_of_documents(Documents.SOURCE_FORMAT_BULK)
+            num_docs += corpus.number_of_documents(Documents.BULK_SOURCE_FORMATS)
         return num_docs
 
     @property

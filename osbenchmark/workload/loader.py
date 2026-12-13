@@ -22,6 +22,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ from jinja2 import meta, select_autoescape
 from osbenchmark import exceptions, time, PROGRAM_NAME, config, version
 from osbenchmark.workload import params, workload
 from osbenchmark.workload.workload import Parallel
-from osbenchmark.utils import io, collections, convert, net, console, modules, opts, repo
+from osbenchmark.utils import io, collections, convert, net, console, modules, opts, parquet, repo
 
 
 class WorkloadSyntaxError(exceptions.InvalidSyntax):
@@ -77,7 +78,8 @@ class WorkloadProcessor:
 
 class WorkloadProcessorRegistry:
     def __init__(self, cfg):
-        self.required_processors = [TaskFilterWorkloadProcessor(cfg), TestModeWorkloadProcessor(cfg), QueryRandomizerWorkloadProcessor(cfg), ServerlessFilterWorkloadProcessor(cfg)]
+        self.required_processors = [ParquetFileListProcessor(cfg), TaskFilterWorkloadProcessor(cfg), TestModeWorkloadProcessor(cfg),
+                                    QueryRandomizerWorkloadProcessor(cfg), ServerlessFilterWorkloadProcessor(cfg)]
         self.workload_processors = []
         self.offline = cfg.opts("system", "offline.mode")
         self.test_mode = cfg.opts("workload", "test.mode.enabled", mandatory=False, default_value=False)
@@ -273,8 +275,26 @@ def set_absolute_data_path(cfg, t):
             if document_set.document_file:
                 if corpus.streaming_ingestion:
                     document_set.data_dir = data_root[0]
+                elif document_set.is_parquet:
+                    if document_set.parquet_files:
+                        document_set.parquet_files = tuple((first_existing(data_root, name), rows)
+                                                           for name, rows in document_set.parquet_files)
+                    if not document_set.is_parquet_glob:
+                        document_set.document_file = document_set.parquet_files[0][0]
                 else:
                     document_set.document_file = first_existing(data_root, document_set.document_file)
+
+
+def parquet_url(document_set, file_name):
+    """
+    :param document_set: A Parquet document set with a ``base-url`` or ``source-url``.
+    :param file_name: A file name relative to ``base-url``.
+    :return: The URL to download the Parquet file from.
+    """
+    if document_set.source_url:
+        return document_set.source_url
+    separator = "" if document_set.base_url.endswith("/") else "/"
+    return f"{document_set.base_url}{separator}{file_name}"
 
 
 def is_simple_workload_mode(cfg):
@@ -422,7 +442,9 @@ class DefaultWorkloadPreparator(WorkloadProcessor):
                 data_root = data_dir(cfg, workload.name, corpus.name)
                 logging.getLogger(__name__).info("Resolved data root directory for document corpus [%s] in workload [%s] "
                                                  "to [%s].", corpus.name, workload.name, data_root)
-                if len(data_root) == 1:
+                if document_set.is_parquet:
+                    preparator.prepare_parquet_document_set(document_set, data_root)
+                elif len(data_root) == 1:
                     preparator.prepare_document_set(document_set, data_root[0])
                 # attempt to prepare everything in the current directory and fallback to the corpus directory
                 elif not preparator.prepare_bundled_document_set(document_set, data_root[0]):
@@ -654,6 +676,49 @@ class DocumentSetPreparator:
                                                f"the expected size of [{document_set.compressed_size_in_bytes}] bytes.")
             else:
                 return False
+
+    def prepare_parquet_document_set(self, document_set, data_roots):
+        """
+        Downloads the Parquet files that are missing locally, or have too few rows, from ``base-url`` or
+        ``source-url`` into the last data root directory.
+
+        :param document_set: A Parquet document set.
+        :param data_roots: The data root directories in which to look for local files.
+        """
+        missing = [(name, rows) for name, rows in document_set.parquet_files
+                   if self._parquet_rows(data_roots, name) < rows]
+        if missing:
+            if not (document_set.base_url or document_set.source_url):
+                raise exceptions.DataError(f"Cannot find [{missing[0][0]}] with [{missing[0][1]}] rows in {data_roots} "
+                                           f"and there is no base-url to download it from.")
+            if self.downloader.offline:
+                raise exceptions.SystemSetupError(f"[{len(missing)}] of [{len(document_set.parquet_files)}] Parquet files are "
+                                                  f"missing or incomplete in {data_roots}, e.g. [{missing[0][0]}]. Run "
+                                                  f"without offline mode to download them.")
+            console.info(f"Downloading [{len(missing)}] Parquet files to [{data_roots[-1]}].", flush=True, logger=self.logger)
+            parquet.download_files_in_subprocess(
+                [(parquet_url(document_set, name), os.path.join(data_roots[-1], name)) for name, _ in missing],
+                lambda line: console.info(line, flush=True, logger=self.logger))
+            for name, expected_rows in missing:
+                rows = self._parquet_rows(data_roots, name)
+                if rows < expected_rows:
+                    raise exceptions.DataError(f"[{name}] contains [{rows}] rows but [{expected_rows}] are expected.")
+        self.logger.info("Will read [%d] rows from [%d] Parquet files.",
+                         document_set.number_of_documents, len(document_set.parquet_files))
+
+    @staticmethod
+    def _parquet_rows(data_roots, name):
+        """
+        :return: The number of rows of the first local copy of ``name``, or -1 if there is none or it cannot be read.
+        """
+        for data_root in data_roots:
+            path = os.path.join(data_root, name)
+            if os.path.isfile(path):
+                try:
+                    return parquet.number_of_rows(path)
+                except (OSError, ValueError):
+                    return -1
+        return -1
 
 
 class TemplateSource:
@@ -928,6 +993,52 @@ class ServerlessFilterWorkloadProcessor(WorkloadProcessor):
         return input_workload
 
 
+class ParquetFileListProcessor(WorkloadProcessor):
+    """
+    Expands each Parquet glob into the matching files and their row counts. It lists ``base-url`` if set, and the
+    data directory if not. In offline mode it reuses the last listing of ``base-url``, so that the prepare step fails
+    if a file of that listing is missing locally.
+    """
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.logger = logging.getLogger(__name__)
+
+    def on_after_load_workload(self, input_workload, **kwargs):
+        for corpus in input_workload.corpora:
+            for document_set in corpus.documents:
+                if document_set.is_parquet_glob and document_set.parquet_files is None:
+                    self._list_files(input_workload.name, corpus.name, document_set)
+        return input_workload
+
+    def _list_files(self, workload_name, corpus_name, document_set):
+        offline = self.cfg.opts("system", "offline.mode")
+        bases = [document_set.base_url.rstrip("/")] if document_set.base_url else data_dir(self.cfg, workload_name, corpus_name)
+        cache_dir = os.path.join(self.cfg.opts("benchmarks", "local.dataset.cache"), corpus_name)
+        for base in bases:
+            pattern_location = f"{base}/{document_set.document_file}"
+            cache_file = os.path.join(cache_dir, f".parquet-listing-{hashlib.sha1(pattern_location.encode()).hexdigest()}.json")
+            if document_set.base_url and offline:
+                files = parquet.cached_files(cache_file)
+                if files is None:
+                    raise exceptions.SystemSetupError(f"Cannot find a listing of [{pattern_location}]. Run once without "
+                                                      f"offline mode to download the files.")
+            else:
+                files = parquet.list_files_in_subprocess(pattern_location, cache_file)
+            if files:
+                break
+        else:
+            raise exceptions.DataError(f"No Parquet files match [{document_set.document_file}] in {bases}.")
+
+        total = sum(rows for _, rows in files)
+        if document_set.number_of_documents > total:
+            raise exceptions.DataError(f"[{pattern_location}] matches [{len(files)}] files with [{total}] rows but "
+                                       f"[{document_set.number_of_documents}] documents are expected.")
+        document_set.parquet_files = tuple((location[len(base) + 1:], rows) for location, rows in files)
+        document_set.number_of_documents = document_set.number_of_documents or total
+        self.logger.info("[%s] matches [%d] files with [%d] rows. Will read [%d] rows.",
+                         pattern_location, len(files), total, document_set.number_of_documents)
+
+
 class TestModeWorkloadProcessor(WorkloadProcessor):
     def __init__(self, cfg):
         self.test_mode_enabled = cfg.opts("workload", "test.mode.enabled", mandatory=False, default_value=False)
@@ -961,6 +1072,9 @@ class TestModeWorkloadProcessor(WorkloadProcessor):
                     # we don't want to check sizes
                     document_set.compressed_size_in_bytes = None
                     document_set.uncompressed_size_in_bytes = None
+                elif document_set.is_parquet:
+                    # Parquet files are read by row range, so test mode reads the first rows of the same file
+                    document_set.number_of_documents = min(document_set.number_of_documents, 1000)
 
         for test_procedure in input_workload.test_procedures:
             for task in test_procedure.schedule:
@@ -1605,6 +1719,8 @@ class WorkloadSpecificationReader:
                                             default_value=workload.Documents.SOURCE_FORMAT_BULK)
             default_action_and_meta_data = self._r(corpus_spec, "includes-action-and-meta-data", mandatory=False,
                                                    default_value=False)
+            default_columns = self._r(corpus_spec, "columns", mandatory=False)
+            default_vector_columns = self._r(corpus_spec, "vector-columns", mandatory=False)
             corpus_target_idx = None
             corpus_target_ds = None
             corpus_target_type = None
@@ -1642,13 +1758,36 @@ class WorkloadSpecificationReader:
                     else:
                         document_archive = None
                         document_file = docs
-                    num_docs = self._r(doc_spec, "document-count", mandatory=not streaming_ingestion)
+                    is_parquet = source_format == workload.Documents.SOURCE_FORMAT_PARQUET
+                    is_parquet_glob = is_parquet and parquet.is_glob(docs)
+                    # For a glob, document-count caps the rows read. The total comes from the file footers.
+                    num_docs = self._r(doc_spec, "document-count", mandatory=not streaming_ingestion and not is_parquet_glob,
+                                       default_value=0 if is_parquet_glob else None)
                     compressed_bytes = self._r(doc_spec, "compressed-bytes", mandatory=False)
                     uncompressed_bytes = self._r(doc_spec, "uncompressed-bytes", mandatory=False)
                     doc_meta_data = self._r(doc_spec, "meta", error_ctx=name, mandatory=False)
+                    columns = self._r(doc_spec, "columns", mandatory=False, default_value=default_columns)
+                    vector_columns = self._r(doc_spec, "vector-columns", mandatory=False, default_value=default_vector_columns)
 
                     includes_action_and_meta_data = self._r(doc_spec, "includes-action-and-meta-data", mandatory=False,
                                                             default_value=default_action_and_meta_data)
+                    if is_parquet and \
+                            (streaming_ingestion or document_file_parts or document_archive or includes_action_and_meta_data):
+                        self._error(f"Document corpus [{name}] uses source-format [parquet], which does not support "
+                                    f"streaming-ingestion, source-file-parts, compressed source files or "
+                                    f"includes-action-and-meta-data.")
+                    if not is_parquet and (columns is not None or vector_columns is not None):
+                        self._error(f"Document corpus [{name}] sets columns or vector-columns, which only source-format "
+                                    f"[parquet] supports.")
+                    if is_parquet_glob and source_url:
+                        self._error(f"Document corpus [{name}] sets source-url, which cannot be used with the glob [{docs}].")
+                    if columns is not None and vector_columns and not set(vector_columns) <= set(columns):
+                        self._error(f"Document corpus [{name}] lists vector-columns {vector_columns} that are not in "
+                                    f"columns {columns}.")
+                    if is_parquet and not is_parquet_glob:
+                        parquet_files = ((document_file, num_docs),)
+                    else:
+                        parquet_files = None
                     if includes_action_and_meta_data:
                         target_idx = None
                         target_type = None
@@ -1694,7 +1833,8 @@ class WorkloadSpecificationReader:
                                            compressed_size_in_bytes=compressed_bytes,
                                            uncompressed_size_in_bytes=uncompressed_bytes,
                                            target_index=target_idx, target_type=target_type,
-                                           target_data_stream=target_ds, meta_data=doc_meta_data)
+                                           target_data_stream=target_ds, meta_data=doc_meta_data,
+                                           parquet_files=parquet_files, columns=columns, vector_columns=vector_columns)
                     corpus.documents.append(docs)
                 else:
                     self._error("Unknown source-format [%s] in document corpus [%s]." % (source_format, name))
