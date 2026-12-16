@@ -37,6 +37,10 @@ def _json_default(value):
         return float(value)
     if isinstance(value, bytes):
         return base64.b64encode(value).decode("ascii")
+    # orjson serializes datetime but not its subclass pandas.Timestamp,
+    # which pyarrow returns for ns timestamps
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
